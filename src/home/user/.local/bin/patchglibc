@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# fix-glibc.sh — point ELF binaries/libraries at a private glibc build.
+#
+# usage: fix-glibc.sh [-n] [-x] [-q] [-g] TARGET...
+#   TARGET   file | directory | the word "node" (current node binary)
+#   -g       patch current node binary first, then the global npm root
+#            (node must be patched first: npm cannot run without it)
+#   -x       in directories, also patch executables (not only .node/.so*)
+#   -n       dry run, change nothing
+#   -q       quiet (print only problems and the summary)
+#
+# env: GLIBC_DIR (default ~/.local/glibc-2.39/usr/lib64)
+#      INTERP    (default $GLIBC_DIR/ld-linux-x86-64.so.2)
+#
+# GLIBC_DIR must also contain libstdc++.so.6 and libgcc_s.so.1 if the
+# patched modules need them.
+# Do not run while the node binary you are patching is running.
+
+set -u
+
+GLIBC_DIR="${GLIBC_DIR:-$HOME/.local/glibc-2.39/usr/lib64}"
+INTERP="${INTERP:-$GLIBC_DIR/ld-linux-x86-64.so.2}"
+
+DRY=0 EXE=0 QUIET=0 GLOBAL=0
+n_patched=0 n_ok=0 n_skip=0 n_fail=0
+
+usage() { sed -n '2,16p' "$0"; exit "${1:-0}"; }
+log()   { [ "$QUIET" = 1 ] || echo "$@"; }
+run()   { if [ "$DRY" = 1 ]; then echo "  would: $*"; else "$@"; fi; }
+
+is_elf() {
+  [ "$(head -c4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
+}
+
+# only touch files that link against glibc or the C++ runtime
+needs_glibc() {
+  readelf -d "$1" 2>/dev/null | grep -qE \
+    'NEEDED.*\[(libc|libm|libdl|libpthread|librt|libutil|libresolv|libnsl|libanl|libstdc\+\+|libgcc_s)\.so|NEEDED.*\[ld-linux'
+}
+
+patch_one() {
+  local f="$1" allow_interp="$2" changed=0 interp rpath first clean new
+
+  case "$(readlink -f "$f")" in "$GLIBC_DIR"/*) return 0 ;; esac
+  is_elf "$f" || return 0
+  if ! needs_glibc "$f"; then n_skip=$((n_skip + 1)); return 0; fi
+
+  # 1) interpreter (executables only)
+  if [ "$allow_interp" = 1 ]; then
+    interp=$(patchelf --print-interpreter "$f" 2>/dev/null || true)
+    if [ -n "$interp" ] && [ "$interp" != "$INTERP" ]; then
+      if run patchelf --set-interpreter "$INTERP" "$f"; then changed=1
+      else echo "FAILED (interpreter): $f" >&2; n_fail=$((n_fail + 1)); return 0; fi
+    fi
+  fi
+
+  # 2) RPATH (not RUNPATH!): searched for the whole dependency chain
+  rpath=$(patchelf --print-rpath "$f" 2>/dev/null || true)
+  first="${rpath%%:*}"
+  if [ "$first" != "$GLIBC_DIR" ] || readelf -d "$f" 2>/dev/null | grep -q '(RUNPATH)'; then
+    clean=$(printf '%s' "$rpath" | tr ':' '\n' | grep -vxF -e "$GLIBC_DIR" -e '' | paste -sd: -)
+    new="$GLIBC_DIR${clean:+:$clean}"
+    if run patchelf --force-rpath --set-rpath "$new" "$f"; then changed=1
+    else echo "FAILED (rpath): $f" >&2; n_fail=$((n_fail + 1)); return 0; fi
+  fi
+
+  if [ "$changed" = 1 ]; then
+    n_patched=$((n_patched + 1))
+    if [ "$DRY" = 1 ]; then log "would patch: $f"; else log "patched: $f"; fi
+  else
+    n_ok=$((n_ok + 1))
+  fi
+}
+
+walk() {
+  local d="$1" f
+  local -a pred=(-name '*.node' -o -name '*.so' -o -name '*.so.*')
+  [ "$EXE" = 1 ] && pred+=(-o -perm /111)
+  while IFS= read -r -d '' f; do
+    patch_one "$f" "$EXE"
+  done < <(find "$d" -type f \( "${pred[@]}" \) -print0)
+}
+
+while getopts ":nxqgh" o; do
+  case $o in
+    n) DRY=1 ;; x) EXE=1 ;; q) QUIET=1 ;; g) GLOBAL=1 ;; h) usage 0 ;; *) usage 1 ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+command -v patchelf >/dev/null || { echo "patchelf not found" >&2; exit 1; }
+[ -e "$INTERP" ] || { echo "interpreter not found: $INTERP" >&2; exit 1; }
+
+targets=("$@")
+if [ "$GLOBAL" = 1 ]; then
+  patch_one "$(readlink -f "$(command -v node)")" 1
+  targets+=("$(npm root -g)")
+fi
+[ "${#targets[@]}" -gt 0 ] || usage 1
+
+for t in "${targets[@]}"; do
+  if   [ "$t" = node ]; then patch_one "$(readlink -f "$(command -v node)")" 1
+  elif [ -d "$t" ];     then walk "$t"
+  elif [ -f "$t" ];     then patch_one "$t" 1
+  else echo "not found: $t" >&2
+  fi
+done
+
+if [ "$DRY" = 1 ]; then
+  echo "dry run — would patch: $n_patched, already ok: $n_ok, skipped (no glibc deps): $n_skip, failed: $n_fail"
+else
+  echo "patched: $n_patched, already ok: $n_ok, skipped (no glibc deps): $n_skip, failed: $n_fail"
+fi
+[ "$n_fail" = 0 ]
